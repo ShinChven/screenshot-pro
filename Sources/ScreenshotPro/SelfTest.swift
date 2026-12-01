@@ -11,6 +11,7 @@ enum SelfTest {
         ok = check("标注渲染（离屏）", testRender()) && ok
         ok = check("快门声音效可加载", ShutterSound.isAvailable) && ok
         ok = check("交互：方形马赛克绘制 / 拖动 / 调整大小 / 撤销", testInteraction()) && ok
+        ok = check("回归：会话析构 / 拖拽中断 / 异常数值防崩溃", testCrashRegressions()) && ok
         ok = check("快捷键显示", Shortcut(keyCode: 19, carbonModifiers: Shortcut.carbonModifiers(from: [.command, .shift])).display == "⇧⌘2") && ok
         print(ok ? "ALL PASSED" : "SOME FAILED")
         return ok
@@ -106,6 +107,98 @@ enum SelfTest {
 
         for f in failures { print("   \(f)") }
         return failures.isEmpty
+    }
+
+    /// 回归测试：覆盖审计发现的悬垂引用、拖拽中途清空越界、极端数值与动画窗口复用
+    private static func testCrashRegressions() -> Bool {
+        _ = NSApplication.shared
+        guard let screen = NSScreen.main else { print("   没有屏幕，跳过"); return true }
+        let size = CGSize(width: 400, height: 300)
+        let pixels = [UInt8](repeating: 180, count: Int(size.width * size.height) * 4)
+        let image = makeImage(pixels, width: Int(size.width), height: Int(size.height))
+        let snap = DisplaySnapshot(screen: screen, frame: CGRect(origin: .zero, size: size), scale: 2, image: image)
+
+        let window = NSWindow(contentRect: CGRect(x: -20000, y: -20000, width: size.width, height: size.height),
+                              styleMask: .borderless, backing: .buffered, defer: false)
+        defer { window.orderOut(nil) }
+
+        func mouse(_ type: NSEvent.EventType, _ p: CGPoint) -> NSEvent {
+            NSEvent.mouseEvent(with: type, location: CGPoint(x: p.x, y: size.height - p.y),
+                               modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber,
+                               context: nil, eventNumber: 0, clickCount: 1, pressure: 1)!
+        }
+        func key(_ chars: String, code: UInt16, cmd: Bool = false) -> NSEvent {
+            NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: cmd ? .command : [], timestamp: 0,
+                             windowNumber: window.windowNumber, context: nil, characters: chars,
+                             charactersIgnoringModifiers: chars, isARepeat: false, keyCode: code)!
+        }
+
+        // 1. 拖拽标注中途按 Delete / ⌘Z / 右键重选，继续拖动并松开不越界崩溃
+        let session1 = CaptureSession.makeForTesting(.normal)
+        let view1 = OverlayView(frame: CGRect(origin: .zero, size: size), snapshot: snap, windows: [], session: session1)
+        window.contentView = view1
+        view1.testSetMosaicBrush(false)
+
+        view1.mouseDown(with: mouse(.leftMouseDown, CGPoint(x: 40, y: 40)))
+        view1.mouseDragged(with: mouse(.leftMouseDragged, CGPoint(x: 300, y: 240)))
+        view1.mouseUp(with: mouse(.leftMouseUp, CGPoint(x: 300, y: 240)))
+        view1.keyDown(with: key("m", code: 46))
+        view1.mouseDown(with: mouse(.leftMouseDown, CGPoint(x: 80, y: 80)))
+        view1.mouseDragged(with: mouse(.leftMouseDragged, CGPoint(x: 180, y: 180)))
+        view1.mouseUp(with: mouse(.leftMouseUp, CGPoint(x: 180, y: 180)))
+
+        // 按住标注拖动中途按 Delete 删除，再继续拖动和松开
+        view1.mouseDown(with: mouse(.leftMouseDown, CGPoint(x: 120, y: 120)))
+        view1.mouseDragged(with: mouse(.leftMouseDragged, CGPoint(x: 130, y: 130)))
+        view1.keyDown(with: key("\u{7f}", code: 51))
+        view1.mouseDragged(with: mouse(.leftMouseDragged, CGPoint(x: 150, y: 150)))
+        view1.mouseUp(with: mouse(.leftMouseUp, CGPoint(x: 150, y: 150)))
+        guard view1.testAnnotations.isEmpty else { return false }
+
+        // 再画一个标注，拖动中途点右键重置为选区态，再继续拖动和松开
+        view1.mouseDown(with: mouse(.leftMouseDown, CGPoint(x: 80, y: 80)))
+        view1.mouseDragged(with: mouse(.leftMouseDragged, CGPoint(x: 180, y: 180)))
+        view1.mouseUp(with: mouse(.leftMouseUp, CGPoint(x: 180, y: 180)))
+        view1.mouseDown(with: mouse(.leftMouseDown, CGPoint(x: 120, y: 120)))
+        view1.mouseDragged(with: mouse(.leftMouseDragged, CGPoint(x: 135, y: 135)))
+        view1.rightMouseDown(with: mouse(.rightMouseDown, CGPoint(x: 135, y: 135)))
+        view1.mouseDragged(with: mouse(.leftMouseDragged, CGPoint(x: 160, y: 160)))
+        view1.mouseUp(with: mouse(.leftMouseUp, CGPoint(x: 160, y: 160)))
+
+        // 2. CaptureSession 已结束并释放后，OverlayView 收到残留事件或 OCR 回车不触发 unowned 崩溃
+        var orphanView: OverlayView?
+        autoreleasepool {
+            let transientSession = CaptureSession.makeForTesting(.ocr)
+            let v = OverlayView(frame: CGRect(origin: .zero, size: size), snapshot: snap, windows: [], session: transientSession)
+            window.contentView = v
+            v.mouseMoved(with: mouse(.mouseMoved, CGPoint(x: 100, y: 100)))
+            transientSession.end(restoreFocus: false)
+            orphanView = v
+        }
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        orphanView?.mouseMoved(with: mouse(.mouseMoved, CGPoint(x: 120, y: 120)))
+        orphanView?.keyDown(with: key("\r", code: 36))
+        orphanView?.keyDown(with: key("\u{1b}", code: 53))
+        orphanView?.rightMouseDown(with: mouse(.rightMouseDown, CGPoint(x: 120, y: 120)))
+        orphanView = nil
+
+        // 3. 图案颜色取亮度不抛 NSException
+        let patternImg = ImageUtil.nsImage(image, scale: 2)
+        let patternColor = NSColor(patternImage: patternImg)
+        guard patternColor.brightnessComponentSafe == 0 else { return false }
+
+        // 4. 钉图极端 scale / 缩放因子保护，以及连续快速 Toast 动画稳定性
+        PinWindow.pin(image, scale: 0, frame: CGRect(x: -15000, y: -15000, width: 120, height: 90))
+        guard let pin = PinWindow.all.last else { return false }
+        pin.zoom(by: .nan, anchor: CGPoint(x: 60, y: 45))
+        pin.zoom(by: .infinity, anchor: CGPoint(x: 60, y: 45))
+        pin.zoom(by: 1.2, anchor: CGPoint(x: 60, y: 45))
+        PinWindow.closeAll()
+
+        Toast.show("SelfTest 1", duration: 0.05)
+        Toast.show("SelfTest 2", duration: 0.05)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.12))
+        return PinWindow.all.isEmpty
     }
 
     /// `--render-settings <png>`：把设置窗口渲染成图片，用于检查排版

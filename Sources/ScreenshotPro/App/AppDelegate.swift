@@ -150,6 +150,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             window.title = L("Screenshot Pro 设置")
             window.styleMask = [.titled, .closable]
             window.isReleasedWhenClosed = false
+            NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: window, queue: .main) { [weak window] _ in
+                window?.makeFirstResponder(nil)
+            }
             settingsWindow = window
         }
         NSApp.activate(ignoringOtherApps: true)

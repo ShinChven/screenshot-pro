@@ -6,7 +6,7 @@ import Foundation
 /// 思路：每帧计算「行签名」（每行缩成 N 个灰度采样），
 /// 和上一帧比较找出内容向上移动的行数 dy，把新露出的 dy 行追加到结果中。
 /// 顶部 / 底部不随滚动变化的区域（吸顶导航栏、底部工具栏）会被识别出来，只保留一份。
-final class ScrollStitcher {
+final class ScrollStitcher: @unchecked Sendable {
     enum Status: Equatable {
         case first
         case unchanged

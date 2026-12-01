@@ -4,8 +4,8 @@ import AppKit
 enum Exporter {
     static func deliver(_ image: CGImage, scale: CGFloat, action: DefaultAction? = nil) {
         var img = image
-        var s = scale
-        if !Settings.shared.exportRetina, scale > 1, let small = ImageUtil.resize(image, factor: 1 / scale) {
+        var s = (scale.isFinite && scale > 0) ? scale : 1
+        if !Settings.shared.exportRetina, s > 1, let small = ImageUtil.resize(image, factor: 1 / s) {
             img = small
             s = 1
         }
@@ -25,12 +25,17 @@ enum Exporter {
     }
 
     static func copy(_ image: CGImage, scale: CGFloat) {
+        let s = (scale.isFinite && scale > 0) ? scale : 1
         let rep = NSBitmapImageRep(cgImage: image)
-        rep.size = NSSize(width: CGFloat(image.width) / scale, height: CGFloat(image.height) / scale)
+        rep.size = NSSize(width: max(1, CGFloat(image.width) / s), height: max(1, CGFloat(image.height) / s))
         let pb = NSPasteboard.general
         pb.clearContents()
-        if let png = rep.representation(using: .png, properties: [:]) { pb.setData(png, forType: .png) }
-        if let tiff = rep.tiffRepresentation { pb.setData(tiff, forType: .tiff) }
+        // 优先只写压缩后的 PNG（macOS 剪贴板服务会按需向旧应用自动转换格式），避免超长截图生成数百 MB 未压缩 TIFF
+        if let png = rep.representation(using: .png, properties: [:]) {
+            pb.setData(png, forType: .png)
+        } else if let tiff = rep.tiffRepresentation {
+            pb.setData(tiff, forType: .tiff)
+        }
     }
 
     @discardableResult

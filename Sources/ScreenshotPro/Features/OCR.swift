@@ -41,7 +41,11 @@ final class OCRResultWindow: NSWindow {
     private let textView: NSTextView
 
     static func show(_ text: String) {
-        current?.orderOut(nil)
+        if let old = current {
+            old.makeFirstResponder(nil)
+            old.orderOut(nil)
+            DispatchQueue.main.async { _ = old }
+        }
         let w = OCRResultWindow(text: text)
         current = w
         NSApp.activate(ignoringOtherApps: true)

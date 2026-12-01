@@ -11,13 +11,19 @@ enum History {
         let pixelSize: String
 
         func thumbnail() -> NSImage? {
-            guard let img = NSImage(contentsOf: url) else { return nil }
             let maxSide: CGFloat = 36
-            let s = img.size
-            guard s.width > 0, s.height > 0 else { return nil }
-            let k = min(maxSide / s.width, maxSide / s.height, 1)
-            img.size = NSSize(width: max(1, s.width * k), height: max(1, s.height * k))
-            return img
+            let options: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceShouldCacheImmediately: true,
+                kCGImageSourceThumbnailMaxPixelSize: Int(maxSide * 2),
+            ]
+            guard let src = CGImageSourceCreateWithURL(url as CFURL, nil),
+                  let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, options as CFDictionary),
+                  cg.width > 0, cg.height > 0 else { return nil }
+            let w = CGFloat(cg.width), h = CGFloat(cg.height)
+            let k = min(maxSide / w, maxSide / h, 1)
+            return NSImage(cgImage: cg, size: NSSize(width: max(1, w * k), height: max(1, h * k)))
         }
     }
 
@@ -31,13 +37,17 @@ enum History {
     private static let queue = DispatchQueue(label: "screenshotpro.history", qos: .utility)
 
     static func add(_ image: CGImage, scale: CGFloat) {
+        let safeScale = (scale.isFinite && scale > 0) ? scale : 1
+        let scaleTag = max(1, Int(safeScale.rounded()))
         queue.async {
-            let ms = Int(Date().timeIntervalSince1970 * 1000)
-            let name = "\(ms)_\(image.width)x\(image.height)@\(Int(scale))x.png"
-            if let data = ImageUtil.encode(image, scale: scale, format: .png) {
-                try? data.write(to: directory.appendingPathComponent(name))
+            autoreleasepool {
+                let ms = Int(Date().timeIntervalSince1970 * 1000)
+                let name = "\(ms)_\(image.width)x\(image.height)@\(scaleTag)x.png"
+                if let data = ImageUtil.encode(image, scale: safeScale, format: .png) {
+                    try? data.write(to: directory.appendingPathComponent(name), options: .atomic)
+                }
+                prune()
             }
-            prune()
         }
     }
 
@@ -72,7 +82,9 @@ enum History {
         let rest = parts[1].split(separator: "@")
         let size = rest.first.map(String.init)?.replacingOccurrences(of: "x", with: " × ") ?? ""
         var scale: CGFloat = 1
-        if rest.count > 1, let s = Double(rest[1].replacingOccurrences(of: "x", with: "")) { scale = CGFloat(s) }
+        if rest.count > 1, let s = Double(rest[1].replacingOccurrences(of: "x", with: "")), s.isFinite, s > 0 {
+            scale = CGFloat(s)
+        }
         return Entry(url: url, date: Date(timeIntervalSince1970: ms / 1000), scale: scale, pixelSize: size)
     }
 

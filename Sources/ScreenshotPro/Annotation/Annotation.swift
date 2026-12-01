@@ -314,6 +314,6 @@ enum AnnotationRenderer {
 
 extension NSColor {
     var brightnessComponentSafe: CGFloat {
-        (usingColorSpace(.sRGB) ?? self).brightnessComponent
+        usingColorSpace(.sRGB)?.brightnessComponent ?? 0
     }
 }

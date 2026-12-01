@@ -221,6 +221,13 @@ final class ShortcutRecorderView: NSView {
         return true
     }
 
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window == nil, recording {
+            recording = false
+        }
+    }
+
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         guard recording else { return false }
         keyDown(with: event)
