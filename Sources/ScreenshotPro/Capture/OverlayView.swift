@@ -2,7 +2,7 @@ import AppKit
 
 /// 单块屏幕上的截图遮罩：选区、窗口识别、放大镜、标注
 final class OverlayView: NSView, NSTextFieldDelegate {
-    private unowned let session: CaptureSession
+    private weak var session: CaptureSession?
     let snapshot: DisplaySnapshot
     private let baseImage: NSImage
     private lazy var mosaicImage: NSImage? = ImageUtil.pixelated(snapshot.image, pointSize: bounds.size, scale: scale)
@@ -48,6 +48,7 @@ final class OverlayView: NSView, NSTextFieldDelegate {
     private var textField: NSTextField?
     private var textOrigin: CGPoint = .zero
     private var textOriginal: Annotation?
+    private var trackingArea: NSTrackingArea?
 
     private let toolbar = Toolbar()
 
@@ -68,8 +69,10 @@ final class OverlayView: NSView, NSTextFieldDelegate {
         super.init(frame: frame)
         wantsLayer = true
         layerContentsRedrawPolicy = .onSetNeedsDisplay
-        addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseMoved, .mouseEnteredAndExited, .activeAlways, .inVisibleRect],
-                                       owner: self, userInfo: nil))
+        let ta = NSTrackingArea(rect: .zero, options: [.mouseMoved, .mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+                                owner: self, userInfo: nil)
+        addTrackingArea(ta)
+        trackingArea = ta
         setupToolbar()
     }
 
@@ -109,15 +112,35 @@ final class OverlayView: NSView, NSTextFieldDelegate {
 
     // MARK: - 状态
 
+    func prepareForTeardown() {
+        if let f = textField {
+            textField = nil
+            textOriginal = nil
+            f.delegate = nil
+            f.removeFromSuperview()
+        }
+        cancelDrag()
+        if let ta = trackingArea {
+            removeTrackingArea(ta)
+            trackingArea = nil
+        }
+    }
+
+    private func cancelDrag() {
+        drag = .none
+        dragUndoSnapshot = nil
+        draft = nil
+    }
+
     func resetToChoosing(clearMouse: Bool = false) {
         commitText()
+        cancelDrag()
         phase = .choosing
         selection = .zero
         annotations.removeAll()
         undoStack.removeAll()
         redoStack.removeAll()
         selectedIndex = nil
-        draft = nil
         tool = nil
         multi.removeAll()
         toolbar.isHidden = true
@@ -134,6 +157,7 @@ final class OverlayView: NSView, NSTextFieldDelegate {
     }
 
     private func enterEditing() {
+        guard let session else { return }
         phase = .editing
         selection = selection.intersection(bounds).integral
         switch session.mode {
@@ -159,16 +183,21 @@ final class OverlayView: NSView, NSTextFieldDelegate {
         toolbar.onAction = { [weak self] action in
             guard let self else { return }
             switch action {
-            case .undo: self.undo()
-            case .redo: self.redo()
+            case .undo:
+                self.undo()
+                self.window?.makeFirstResponder(self)
+            case .redo:
+                self.redo()
+                self.window?.makeFirstResponder(self)
             case .ocr: self.finish(.ocr)
             case .scroll: self.finish(.scroll)
             case .pin: self.finish(.pin)
             case .save: self.finish(.save)
-            case .cancel: self.session.end()
+            case .cancel:
+                self.cancelText()
+                self.session?.end()
             case .done: self.finish(.defaultAction)
             }
-            self.window?.makeFirstResponder(self)
         }
         toolbar.onColor = { [weak self] i in self?.applyStyle { $0.colorIndex = i } }
         toolbar.onWidth = { [weak self] i in self?.applyStyle { $0.widthLevel = i } }
@@ -178,6 +207,7 @@ final class OverlayView: NSView, NSTextFieldDelegate {
 
     private func setTool(_ t: Tool?) {
         commitText()
+        cancelDrag()
         tool = t
         selectedIndex = nil
         refreshToolbar()
@@ -186,7 +216,7 @@ final class OverlayView: NSView, NSTextFieldDelegate {
     }
 
     private func refreshToolbar() {
-        let styleTool = tool ?? selectedIndex.map { annotations[$0].tool }
+        let styleTool = tool ?? selectedIndex.flatMap { annotations.indices.contains($0) ? annotations[$0].tool : nil }
         toolbar.update(tool: tool, styleTool: styleTool, style: style)
     }
 
@@ -215,7 +245,7 @@ final class OverlayView: NSView, NSTextFieldDelegate {
     }
 
     private func layoutToolbar() {
-        guard phase == .editing, session.mode == .normal else { toolbar.isHidden = true; return }
+        guard phase == .editing, session?.mode == .normal else { toolbar.isHidden = true; return }
         let size = toolbar.preferredSize
         var x = selection.maxX - size.width
         var y = selection.maxY + 8
@@ -557,7 +587,7 @@ final class OverlayView: NSView, NSTextFieldDelegate {
                 if selection.contains(p) { finish(.defaultAction); return }
             }
             // 1. 选中标注的控制点：调整大小 / 端点
-            if let i = selectedIndex, let h = annotationHandle(at: p) {
+            if let i = selectedIndex, annotations.indices.contains(i), let h = annotationHandle(at: p) {
                 dragUndoSnapshot = annotations
                 drag = .resizeAnnotation(i, h, annotations[i])
                 return
@@ -606,7 +636,7 @@ final class OverlayView: NSView, NSTextFieldDelegate {
         switch drag {
         case .pending(let s, _):
             if hypot(p.x - s.x, p.y - s.y) > 3 {
-                session.didBeginSelection(in: self)
+                session?.didBeginSelection(in: self)
                 multi.removeAll()
                 drag = .newSelection(s)
                 selection = Self.rect(s, p)
@@ -626,7 +656,7 @@ final class OverlayView: NSView, NSTextFieldDelegate {
             guard var d = draft else { break }
             if d.isFreehand {
                 if let last = d.points.last, hypot(last.x - p.x, last.y - p.y) >= 1 { d.points.append(p) }
-            } else {
+            } else if !d.points.isEmpty {
                 var e = p
                 if event.modifierFlags.contains(.shift), let s = d.points.first {
                     e = Self.constrain(from: s, to: p, tool: d.tool)
@@ -635,17 +665,20 @@ final class OverlayView: NSView, NSTextFieldDelegate {
             }
             draft = d
         case .moveAnnotation(let i, let s, let orig):
+            guard annotations.indices.contains(i) else { cancelDrag(); break }
             var a = orig
             a.move(dx: p.x - s.x, dy: p.y - s.y)
             annotations[i] = a
         case .resizeAnnotation(let i, let h, let orig):
+            guard annotations.indices.contains(i) else { cancelDrag(); break }
             var a = orig
             switch h {
             case .box(let bh):
                 let r = Self.resized(orig.rect, handle: bh, to: p)
                 a.points = [r.origin, CGPoint(x: r.maxX, y: r.maxY)]
             case .endpoint(let first):
-                let anchor = first ? orig.points.last! : orig.points.first!
+                guard let firstPt = orig.points.first, let lastPt = orig.points.last, !a.points.isEmpty else { break }
+                let anchor = first ? lastPt : firstPt
                 let e = event.modifierFlags.contains(.shift) ? Self.constrain(from: anchor, to: p, tool: orig.tool) : p
                 if first { a.points[0] = e } else { a.points[a.points.count - 1] = e }
             }
@@ -665,7 +698,7 @@ final class OverlayView: NSView, NSTextFieldDelegate {
             } else if mods.contains(.option) {
                 captureIndependentWindow(at: p)
             } else if let h = hover {
-                session.didBeginSelection(in: self)
+                session?.didBeginSelection(in: self)
                 multi.removeAll()
                 selection = h.rect
                 enterEditing()
@@ -686,7 +719,7 @@ final class OverlayView: NSView, NSTextFieldDelegate {
             }
             draft = nil
         case .moveAnnotation(let i, _, let orig), .resizeAnnotation(let i, _, let orig):
-            if let snap = dragUndoSnapshot, annotations[i].points != orig.points {
+            if annotations.indices.contains(i), let snap = dragUndoSnapshot, annotations[i].points != orig.points {
                 undoStack.append(snap)
                 redoStack.removeAll()
             }
@@ -708,7 +741,7 @@ final class OverlayView: NSView, NSTextFieldDelegate {
             resetToChoosing()
             updateHover(point(event))
         } else {
-            session.end()
+            session?.end()
         }
     }
 
@@ -766,7 +799,7 @@ final class OverlayView: NSView, NSTextFieldDelegate {
 
     private func toggleMulti(at p: CGPoint) {
         guard let w = windowRects.first(where: { $0.rect.contains(p) }) else { NSSound.beep(); return }
-        session.didBeginSelection(in: self)
+        session?.didBeginSelection(in: self)
         if let i = multi.firstIndex(where: { $0.id == w.id }) { multi.remove(at: i) } else { multi.append(w) }
         needsDisplay = true
     }
@@ -774,7 +807,7 @@ final class OverlayView: NSView, NSTextFieldDelegate {
     private func captureIndependentWindow(at p: CGPoint) {
         guard let w = windowRects.first(where: { $0.rect.contains(p) }) else { NSSound.beep(); return }
         let shadow = Settings.shared.windowShadow
-        session.end()
+        session?.end()
         Task { @MainActor in
             do {
                 let (img, scale) = try await ScreenCapturer.captureWindow(w.id, shadow: shadow)
@@ -789,13 +822,15 @@ final class OverlayView: NSView, NSTextFieldDelegate {
         let ids = multi.map(\.id)
         let shadow = Settings.shared.windowShadow
         let all = WindowList.onScreen()
-        session.end()
+        session?.end()
         Task { @MainActor in
             do {
                 var parts: [(CGImage, CGFloat, CGRect)] = []
                 for id in ids {
                     guard let entry = all.first(where: { $0.id == id }) else { continue }
-                    let (img, s) = try await ScreenCapturer.captureWindow(id, shadow: shadow)
+                    let (img, rawScale) = try await ScreenCapturer.captureWindow(id, shadow: shadow)
+                    let s = (rawScale.isFinite && rawScale > 0) ? rawScale : 2
+                    guard img.width > 0, img.height > 0 else { continue }
                     // 图片（可能含阴影）以窗口中心对齐
                     let size = CGSize(width: CGFloat(img.width) / s, height: CGFloat(img.height) / s)
                     let r = CGRect(x: entry.frame.midX - size.width / 2, y: entry.frame.midY - size.height / 2,
@@ -805,7 +840,9 @@ final class OverlayView: NSView, NSTextFieldDelegate {
                 guard !parts.isEmpty else { return }
                 let scale = parts.map(\.1).max() ?? 2
                 let union = parts.map(\.2).reduce(parts[0].2) { $0.union($1) }
-                guard let ctx = ImageUtil.makeContext(width: Int(union.width * scale), height: Int(union.height * scale)) else { return }
+                guard union.width.isFinite, union.height.isFinite, union.width >= 1, union.height >= 1,
+                      let ctx = ImageUtil.makeContext(width: max(1, Int((union.width * scale).rounded())),
+                                                      height: max(1, Int((union.height * scale).rounded()))) else { return }
                 ctx.interpolationQuality = .high
                 // ids 顺序为点选顺序；先画后点选的（假设在下层）——按屏幕层级从后往前画
                 let order = all.map(\.id)
@@ -830,16 +867,19 @@ final class OverlayView: NSView, NSTextFieldDelegate {
 
         switch event.keyCode {
         case 53: // Esc
-            if !multi.isEmpty { multi.removeAll(); needsDisplay = true } else { session.end() }
+            if !multi.isEmpty { multi.removeAll(); needsDisplay = true } else { session?.end() }
             return
         case 36, 76: // Return / Enter
             if !multi.isEmpty { captureMulti() }
             else if phase == .editing { finish(.defaultAction) }
-            else if let h = hover {
-                session.didBeginSelection(in: self)
-                selection = h.rect
-                enterEditing()
-                if session.mode == .normal { finish(.defaultAction) }
+            else if let h = hover, let mode = session?.mode {
+                session?.didBeginSelection(in: self)
+                selection = h.rect.intersection(bounds).integral
+                if mode == .normal {
+                    finish(.defaultAction)
+                } else {
+                    enterEditing()
+                }
             }
             return
         case 51, 117: // Delete
@@ -890,7 +930,7 @@ final class OverlayView: NSView, NSTextFieldDelegate {
             CGAssociateMouseAndMouseCursorPosition(1)
             mouse = np
             updateHover(np)
-        } else if let i = selectedIndex {
+        } else if let i = selectedIndex, annotations.indices.contains(i) {
             pushUndo()
             annotations[i].move(dx: dx, dy: dy)
         } else {
@@ -910,7 +950,7 @@ final class OverlayView: NSView, NSTextFieldDelegate {
         let text = rgb ? "rgb(\(c.r), \(c.g), \(c.b))" : hex
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(text, forType: .string)
-        session.end()
+        session?.end()
         Toast.show(L("已复制颜色 %@", text))
     }
 
@@ -923,6 +963,7 @@ final class OverlayView: NSView, NSTextFieldDelegate {
 
     private func undo() {
         commitText()
+        cancelDrag()
         guard let last = undoStack.popLast() else { return }
         redoStack.append(annotations)
         annotations = last
@@ -932,6 +973,8 @@ final class OverlayView: NSView, NSTextFieldDelegate {
     }
 
     private func redo() {
+        commitText()
+        cancelDrag()
         guard let next = redoStack.popLast() else { return }
         undoStack.append(annotations)
         annotations = next
@@ -941,7 +984,8 @@ final class OverlayView: NSView, NSTextFieldDelegate {
     }
 
     private func deleteSelected() {
-        guard let i = selectedIndex, i < annotations.count else { return }
+        guard let i = selectedIndex, annotations.indices.contains(i) else { return }
+        cancelDrag()
         pushUndo()
         annotations.remove(at: i)
         selectedIndex = nil
@@ -1030,10 +1074,12 @@ final class OverlayView: NSView, NSTextFieldDelegate {
     }
 
     private func editText(at i: Int) {
+        guard annotations.indices.contains(i), let origin = annotations[i].points.first else { return }
+        cancelDrag()
         pushUndo()
         let a = annotations.remove(at: i)
         selectedIndex = nil
-        startText(at: a.points[0], initial: a.text, original: a)
+        startText(at: origin, initial: a.text, original: a)
         needsDisplay = true
     }
 
@@ -1043,29 +1089,30 @@ final class OverlayView: NSView, NSTextFieldDelegate {
 
     func finish(_ action: FinishAction) {
         commitText()
+        cancelDrag()
         guard selection.width >= 1, selection.height >= 1 else { return }
         switch action {
         case .scroll:
             let rect = selection
             let screen = snapshot.screen
             let s = scale
-            session.end()
+            session?.end()
             ScrollCaptureController.start(screen: screen, rectInScreen: rect, scale: s)
         case .ocr:
             guard let img = render(withAnnotations: false) else { return }
-            session.end()
+            session?.end()
             OCRService.run(on: img)
         case .pin:
             guard let img = render(withAnnotations: true) else { return }
             let frame = globalRect(selection)
             let s = scale
-            session.end(restoreFocus: false)
+            session?.end(restoreFocus: false)
             ShutterSound.play()
             PinWindow.pin(img, scale: s, frame: frame)
         case .defaultAction, .copy, .save:
             guard let img = render(withAnnotations: true) else { return }
             let s = scale
-            session.end()
+            session?.end()
             let a: DefaultAction? = action == .copy ? .copy : (action == .save ? .save : nil)
             Exporter.deliver(img, scale: s, action: a)
         }

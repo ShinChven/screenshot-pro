@@ -11,22 +11,40 @@ final class ScrollCaptureController {
     private let stitcher = ScrollStitcher()
     private let queue = DispatchQueue(label: "screenshotpro.stitch", qos: .userInitiated)
 
+    private struct Progress {
+        let status: ScrollStitcher.Status
+        let totalHeight: Int
+        let frameCount: Int
+    }
+
     private var borderWindow: NSWindow?
     private var panel: NSPanel?
     private var label: NSTextField?
+    private var screenObserver: NSObjectProtocol?
     private var running = true
     private var finishing = false
 
     private init(screen: NSScreen, rect: CGRect, scale: CGFloat) {
         self.screen = screen
         self.rect = rect
-        self.scale = scale
+        self.scale = (scale.isFinite && scale > 0) ? scale : 1
+    }
+
+    deinit {
+        if let obs = screenObserver { NotificationCenter.default.removeObserver(obs) }
     }
 
     static func start(screen: NSScreen, rectInScreen: CGRect, scale: CGFloat) {
         guard current == nil else { return }
-        let c = ScrollCaptureController(screen: screen, rect: rectInScreen.integral, scale: scale)
+        let r = rectInScreen.integral
+        guard r.width >= 4, r.height >= 4 else { return }
+        let c = ScrollCaptureController(screen: screen, rect: r, scale: scale)
         current = c
+        c.screenObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main
+        ) { [weak c] _ in
+            c?.cancel()
+        }
         c.showChrome()
         Task { @MainActor in await c.run() }
     }
@@ -94,14 +112,14 @@ final class ScrollCaptureController {
         panel = p
     }
 
-    private func update(_ status: ScrollStitcher.Status) {
-        let px = stitcher.totalHeight
-        switch status {
+    private func update(_ progress: Progress) {
+        let px = progress.totalHeight
+        switch progress.status {
         case .rejected:
             label?.stringValue = L("⚠️ 滚动太快，请慢一点 · 已拼接 %ld px", px)
             label?.textColor = NSColor(srgbRed: 1, green: 0.8, blue: 0.3, alpha: 1)
         default:
-            label?.stringValue = stitcher.frameCount <= 1 ? L("请滚动选区内的内容（向下）…") : L("已拼接 %ld px · %ld 帧", px, stitcher.frameCount)
+            label?.stringValue = progress.frameCount <= 1 ? L("请滚动选区内的内容（向下）…") : L("已拼接 %ld px · %ld 帧", px, progress.frameCount)
             label?.textColor = .white
         }
     }
@@ -111,8 +129,10 @@ final class ScrollCaptureController {
     @MainActor
     private func run() async {
         try? await Task.sleep(nanoseconds: 200_000_000)  // 等边框窗口出现，便于排除
+        guard running, !finishing else { return }
         do {
             let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+            guard running, !finishing else { return }
             guard let id = screen.displayID, let display = content.displays.first(where: { $0.displayID == id }) else {
                 throw CaptureError.displayNotFound
             }
@@ -121,28 +141,39 @@ final class ScrollCaptureController {
             let filter = SCContentFilter(display: display, excludingWindows: mine)
             let config = SCStreamConfiguration()
             config.sourceRect = rect
-            config.width = Int(rect.width * scale)
-            config.height = Int(rect.height * scale)
+            config.width = max(1, Int((rect.width * scale).rounded()))
+            config.height = max(1, Int((rect.height * scale).rounded()))
             config.showsCursor = false
             config.captureResolution = .best
 
-            while running {
+            let stitcher = self.stitcher
+            let queue = self.queue
+            while running, !finishing {
                 let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
-                guard running else { break }
-                let status: ScrollStitcher.Status = await withCheckedContinuation { cont in
-                    queue.async { cont.resume(returning: self.stitcher.add(image)) }
+                guard running, !finishing else { break }
+                let progress: Progress = await withCheckedContinuation { cont in
+                    queue.async {
+                        let status = stitcher.add(image)
+                        let p = Progress(status: status, totalHeight: stitcher.totalHeight, frameCount: stitcher.frameCount)
+                        cont.resume(returning: p)
+                    }
                 }
-                update(status)
-                if stitcher.totalHeight >= ScrollStitcher.maxHeight {
+                guard running, !finishing else { break }
+                update(progress)
+                if progress.totalHeight >= ScrollStitcher.maxHeight {
                     Toast.show(L("已达到最大长度"))
                     finish()
                     break
                 }
                 try await Task.sleep(nanoseconds: 90_000_000)
             }
-        } catch {
-            Toast.show(L("长截图失败：%@", error.localizedDescription))
+        } catch is CancellationError {
             cancel()
+        } catch {
+            if running, !finishing {
+                Toast.show(L("长截图失败：%@", error.localizedDescription))
+                cancel()
+            }
         }
     }
 
@@ -154,12 +185,14 @@ final class ScrollCaptureController {
         finishing = true
         running = false
         label?.stringValue = L("正在拼接…")
+        let stitcher = self.stitcher
+        let scale = self.scale
         queue.async {
-            let result = self.stitcher.result()
+            let result = stitcher.result()
             DispatchQueue.main.async {
                 self.teardown()
                 if let result {
-                    Exporter.deliver(result, scale: self.scale)
+                    Exporter.deliver(result, scale: scale)
                 } else {
                     Toast.show(L("没有截取到内容"))
                 }
@@ -168,15 +201,24 @@ final class ScrollCaptureController {
     }
 
     private func cancel() {
+        guard running || borderWindow != nil || panel != nil else { return }
         running = false
         teardown()
     }
 
     private func teardown() {
+        if let obs = screenObserver {
+            NotificationCenter.default.removeObserver(obs)
+            screenObserver = nil
+        }
+        panel?.makeFirstResponder(nil)
         borderWindow?.orderOut(nil)
         panel?.orderOut(nil)
+        let retained: Any = (self, borderWindow, panel)
+        DispatchQueue.main.async { _ = retained }
         borderWindow = nil
         panel = nil
+        label = nil
         if Self.current === self { Self.current = nil }
     }
 }

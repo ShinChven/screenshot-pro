@@ -32,18 +32,22 @@ enum CaptureError: LocalizedError {
 }
 
 enum ScreenCapturer {
-    /// 冻结所有屏幕的当前画面
+    /// 冻结所有屏幕的当前画面（隔离在主线程以安全读取 NSScreen）
+    @MainActor
     static func snapshotAllScreens(showCursor: Bool) async throws -> [DisplaySnapshot] {
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
         var result: [DisplaySnapshot] = []
         for screen in NSScreen.screens {
             guard let id = screen.displayID,
                   let display = content.displays.first(where: { $0.displayID == id }) else { continue }
+            let scale = max(1, screen.backingScaleFactor)
+            let width = Int((screen.frame.width * scale).rounded())
+            let height = Int((screen.frame.height * scale).rounded())
+            guard width >= 1, height >= 1 else { continue }
             let filter = SCContentFilter(display: display, excludingWindows: [])
             let config = SCStreamConfiguration()
-            let scale = screen.backingScaleFactor
-            config.width = Int(screen.frame.width * scale)
-            config.height = Int(screen.frame.height * scale)
+            config.width = width
+            config.height = height
             config.showsCursor = showCursor
             config.captureResolution = .best
             let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
@@ -60,11 +64,15 @@ enum ScreenCapturer {
             throw CaptureError.windowNotFound
         }
         let filter = SCContentFilter(desktopIndependentWindow: window)
-        let scale = CGFloat(filter.pointPixelScale)
+        let rawScale = CGFloat(filter.pointPixelScale)
+        let scale = (rawScale.isFinite && rawScale > 0) ? rawScale : 2
         let rect = filter.contentRect
+        guard rect.width.isFinite, rect.height.isFinite, rect.width >= 1, rect.height >= 1 else {
+            throw CaptureError.windowNotFound
+        }
         let config = SCStreamConfiguration()
-        config.width = max(1, Int(rect.width * scale))
-        config.height = max(1, Int(rect.height * scale))
+        config.width = max(1, Int((rect.width * scale).rounded()))
+        config.height = max(1, Int((rect.height * scale).rounded()))
         config.showsCursor = false
         config.ignoreShadowsSingleWindow = !shadow
         config.captureResolution = .best

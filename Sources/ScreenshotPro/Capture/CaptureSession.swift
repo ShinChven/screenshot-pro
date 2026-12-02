@@ -16,6 +16,7 @@ final class OverlayWindow: NSWindow {
 
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { true }
+    override var worksWhenModal: Bool { true }
 }
 
 /// 显示冻结画面的底图（layer-hosting，避免每次重绘整张截图）
@@ -44,25 +45,37 @@ final class CaptureSession {
     private(set) var windows: [OverlayWindow] = []
     private(set) var views: [OverlayView] = []
     private var previousApp: NSRunningApplication?
+    private var screenObserver: NSObjectProtocol?
+    private var ended = false
 
     private init(mode: Mode) { self.mode = mode }
 
+    deinit {
+        if let obs = screenObserver { NotificationCenter.default.removeObserver(obs) }
+    }
+
     /// 仅供自检使用：不截屏、不弹窗口的空会话
-    static func makeForTesting() -> CaptureSession { CaptureSession(mode: .normal) }
+    static func makeForTesting(_ mode: Mode = .normal) -> CaptureSession { CaptureSession(mode: mode) }
 
     static func start(_ mode: Mode) {
-        guard current == nil, ScrollCaptureController.current == nil else { return }
+        guard current == nil, ScrollCaptureController.current == nil, NSApp.modalWindow == nil else { return }
         guard Permissions.ensureScreenCapture() else { return }
         let session = CaptureSession(mode: mode)
         current = session
         session.previousApp = NSWorkspace.shared.frontmostApplication
+        session.screenObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main
+        ) { [weak session] _ in
+            session?.end()
+        }
         let windowList = WindowList.onScreen()
         Task { @MainActor in
             do {
                 let snaps = try await ScreenCapturer.snapshotAllScreens(showCursor: Settings.shared.showCursor)
+                guard !session.ended, Self.current === session else { return }
                 session.present(snaps, windowList)
             } catch {
-                current = nil
+                session.end(restoreFocus: false)
                 Toast.show(L("截图失败：%@", error.localizedDescription))
             }
         }
@@ -98,9 +111,19 @@ final class CaptureSession {
     }
 
     func end(restoreFocus: Bool = true) {
-        for w in windows { w.orderOut(nil) }
-        // 当前可能还在某个遮罩视图的事件处理中，推迟到下一轮 runloop 再释放
-        let retained = (windows, views)
+        guard !ended else { return }
+        ended = true
+        if let obs = screenObserver {
+            NotificationCenter.default.removeObserver(obs)
+            screenObserver = nil
+        }
+        for v in views { v.prepareForTeardown() }
+        for w in windows {
+            w.makeFirstResponder(nil)
+            w.orderOut(nil)
+        }
+        // 当前可能还在某个遮罩视图的事件处理中，把会话与窗口一并推迟到下一轮 runloop 再释放
+        let retained: Any = (self, windows, views)
         DispatchQueue.main.async { _ = retained }
         windows.removeAll()
         views.removeAll()
