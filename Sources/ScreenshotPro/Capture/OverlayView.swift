@@ -1,5 +1,18 @@
 import AppKit
 
+/// Fonts used in the per-frame overlay drawing (magnifier, size label, hints).
+/// Created once and kept alive for the whole process: building fresh NSFont
+/// instances on every mouse move let CoreText's background shaping queue free
+/// a font while the main thread was copying it into a string's attributes,
+/// which aborted inside CTLineCreateWithAttributedString.
+enum OverlayFonts {
+    static let sizeLabel = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .medium)
+    static let badge = NSFont.systemFont(ofSize: 13, weight: .bold)
+    static let hint = NSFont.systemFont(ofSize: 12, weight: .medium)
+    static let magnifierSmall = NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .regular)
+    static let magnifierBig = NSFont.monospacedSystemFont(ofSize: 11, weight: .semibold)
+}
+
 /// 单块屏幕上的截图遮罩：选区、窗口识别、放大镜、标注
 final class OverlayView: NSView, NSTextFieldDelegate {
     private weak var session: CaptureSession?
@@ -378,7 +391,7 @@ final class OverlayView: NSView, NSTextFieldDelegate {
     private func drawSizeLabel(in ctx: CGContext) {
         let w = Int((selection.width * exportScale).rounded()), h = Int((selection.height * exportScale).rounded())
         let text = "\(w) × \(h)"
-        let attrs: [NSAttributedString.Key: Any] = [.font: NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .medium),
+        let attrs: [NSAttributedString.Key: Any] = [.font: OverlayFonts.sizeLabel,
                                                     .foregroundColor: NSColor.white]
         let size = (text as NSString).size(withAttributes: attrs)
         var origin = CGPoint(x: selection.minX, y: selection.minY - size.height - 10)
@@ -394,14 +407,14 @@ final class OverlayView: NSView, NSTextFieldDelegate {
         let r: CGFloat = 12
         ctx.setFillColor(NSColor.controlAccentColor.cgColor)
         ctx.fillEllipse(in: CGRect(x: c.x - r, y: c.y - r, width: r * 2, height: r * 2))
-        let attrs: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: 13, weight: .bold),
+        let attrs: [NSAttributedString.Key: Any] = [.font: OverlayFonts.badge,
                                                     .foregroundColor: NSColor.white]
         let s = (text as NSString).size(withAttributes: attrs)
         (text as NSString).draw(at: CGPoint(x: c.x - s.width / 2, y: c.y - s.height / 2), withAttributes: attrs)
     }
 
     private func drawHint(_ text: String, in ctx: CGContext) {
-        let attrs: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: 12, weight: .medium),
+        let attrs: [NSAttributedString.Key: Any] = [.font: OverlayFonts.hint,
                                                     .foregroundColor: NSColor.white]
         let size = (text as NSString).size(withAttributes: attrs)
         let box = CGRect(x: bounds.midX - size.width / 2 - 14, y: 36, width: size.width + 28, height: size.height + 12)
@@ -468,9 +481,9 @@ final class OverlayView: NSView, NSTextFieldDelegate {
             ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.6).cgColor)
             ctx.stroke(CGRect(x: info.minX + 8, y: info.minY + 22, width: 12, height: 12))
         }
-        let small: [NSAttributedString.Key: Any] = [.font: NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .regular),
+        let small: [NSAttributedString.Key: Any] = [.font: OverlayFonts.magnifierSmall,
                                                     .foregroundColor: NSColor.white.withAlphaComponent(0.85)]
-        let big: [NSAttributedString.Key: Any] = [.font: NSFont.monospacedSystemFont(ofSize: 11, weight: .semibold),
+        let big: [NSAttributedString.Key: Any] = [.font: OverlayFonts.magnifierBig,
                                                   .foregroundColor: NSColor.white]
         ("\(Int(p.x)), \(Int(p.y)) pt" as NSString).draw(at: CGPoint(x: info.minX + 8, y: info.minY + 5), withAttributes: small)
         (hex as NSString).draw(at: CGPoint(x: info.minX + 26, y: info.minY + 20), withAttributes: big)
